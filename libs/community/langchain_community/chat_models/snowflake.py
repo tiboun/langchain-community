@@ -1,4 +1,6 @@
 import json
+import logging
+from collections.abc import AsyncIterator, Callable, Generator, Iterator, Sequence
 from typing import (
     Any,
     Callable,
@@ -12,8 +14,15 @@ from typing import (
     Union,
 )
 
+import httpx
+from httpx_sse import aconnect_sse, connect_sse
+from langchain_core.callbacks import (
+    AsyncCallbackManagerForLLMRun,
+    CallbackManagerForLLMRun,
+)
 from langchain_core.callbacks.manager import CallbackManagerForLLMRun
-from langchain_core.language_models import BaseChatModel
+from langchain_core.language_models import BaseChatModel, LanguageModelInput
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -21,17 +30,23 @@ from langchain_core.messages import (
     ChatMessage,
     HumanMessage,
     SystemMessage,
+    ToolCallChunk,
+    ToolMessage,
 )
+from langchain_core.messages.ai import UsageMetadata
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langchain_core.utils import (
     convert_to_secret_str,
     get_from_dict_or_env,
     get_pydantic_field_names,
 )
-from langchain_core.utils.function_calling import convert_to_openai_tool
+from langchain_core.utils.function_calling import convert_to_openai_tool  # type: ignore
 from langchain_core.utils.utils import _build_model_kwargs
 from pydantic import Field, SecretStr, model_validator
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_ROLES: List[str] = [
     "system",
@@ -112,7 +127,7 @@ class ChatSnowflakeCortex(BaseChatModel):
 
     model: str = "mistral-large"
     """Snowflake cortex hosted LLM model name, defaulted to `mistral-large`.
-        Refer to docs for more options. Also note, not all models support 
+        Refer to docs for more options. Also note, not all models support
         agentic workflows."""
 
     cortex_function: str = "complete"
@@ -127,7 +142,7 @@ class ChatSnowflakeCortex(BaseChatModel):
 
     top_p: Optional[float] = 0
     """top_p adjusts the number of choices for each predicted tokens based on
-        cumulative probabilities. Value should be ranging between 0.0 and 1.0. 
+        cumulative probabilities. Value should be ranging between 0.0 and 1.0.
     """
 
     snowflake_username: Optional[str] = Field(default=None, alias="username")
@@ -389,3 +404,423 @@ class ChatSnowflakeCortex(BaseChatModel):
             raise ChatSnowflakeCortexError(
                 f"Error while making request to Snowflake Cortex stream: {e}"
             )
+
+
+class _EventToChunk:
+    """Keep context of the snowflake response. Requires to create one instance per response."""
+
+    last_type_was_tool = False
+    tool_index = 0
+
+    def add_event(self, event: dict[str, Any]) -> ChatGenerationChunk:
+        usage_metadata: UsageMetadata | None = None
+        if "usage" in event:
+            usage_info = event["usage"]
+            input_tokens = usage_info.get("prompt_tokens") or 0
+            completion_tokens = usage_info.get("completion_tokens") or 0
+            guard_tokens = usage_info.get("guard_tokens") or 0
+            output_tokens = completion_tokens + guard_tokens
+            total_tokens = usage_info.get("total_tokens") or (
+                input_tokens + output_tokens
+            )
+            usage_metadata = UsageMetadata(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+            )
+        delta = event["choices"][0]["delta"]
+
+        delta_type = delta["type"]
+
+        if self.last_type_was_tool and delta_type != "tool_use":
+            self.tool_index += 1
+
+        # --- normal text ---
+        if delta_type == "text" and "content" in delta:
+            return ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content=delta["content"] or "", usage_metadata=usage_metadata
+                )
+            )
+
+        # --- tool call start ---
+        elif delta_type == "tool_use":
+            self.last_type_was_tool = True
+            tool_id: str | None = delta.get("tool_use_id", None)
+            tool_name: str | None = delta.get("name", None)
+            args: str | None = delta.get("input", None)
+            return ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        ToolCallChunk(
+                            id=tool_id, name=tool_name, index=self.tool_index, args=args
+                        )
+                    ],
+                    usage_metadata=usage_metadata,
+                )
+            )
+        else:
+            return ChatGenerationChunk(
+                message=AIMessageChunk(content="", usage_metadata=usage_metadata)
+            )
+
+
+class ChatSnowflakeCortexAPI(BaseChatModel):
+    """LangChain ChatModel wrapper for Snowflake Cortex API.
+
+    Supports sync/async, streaming, and structured tool calling.
+    """
+
+    """The model to use in snowflake"""
+    model: str = Field(
+        "claude-4-sonnet",
+        description="The inference model to use. See https://docs.snowflake.com/en/user-guide/snowflake-cortex/aisql#label-cortex-llm-availability",
+    )
+    """Snowflake account identifier"""
+    snowflake_account: str = Field(
+        ...,
+        description="account identifier. See https://docs.snowflake.com/en/user-guide/admin-account-identifier",
+    )
+    """Programmatic access token"""
+    snowflake_pat: str = Field(
+        ...,
+        description="Programmatic Access Token. See https://docs.snowflake.com/en/developer-guide/snowflake-rest-api/authentication#label-sfrest-authenticating-pat",
+        alias="api_key",
+    )
+    """Maximum request timeout"""
+    timeout: int = 60
+    """An object that controls whether Cortex Guard guardrails are used for the request. The object contains two fields:
+        enabled:
+            A boolean that controls whether guardrails are used for the request.
+            If this field is not present or is not true, guardrails are not used.
+
+        response_when_unsafe:
+            A string that determines the response when the Cortex Guard model deems the response unsafe.
+            This string, not the actual completion, is returned in the output.
+            Default: “Response filtered by Cortex Guard”
+    """
+    guardrails: dict[str, Any] | None = None
+    """A value between 1 and 16384 (inclusive) that controls the maximum number of tokens to output.
+    Output is truncated after this number of tokens.
+    Default: 16384
+    """
+    max_tokens: int | None = None
+    """A value from 0 to 1 (inclusive) that controls the diversity of the language model
+    by restricting the set of possible tokens that the model outputs.
+    Default: 1.0
+    """
+    top_p: float | None = None
+    """A value from 0 to 1 (inclusive) that controls the randomness of the output of the language model
+    by influencing which possible token is chosen at each step.
+    Default: 0.0
+    """
+    temperature: float | None = None
+    """Define custom http_client"""
+    # Configure a custom httpx client. See the
+    # [httpx documentation](https://www.python-httpx.org/api/#client) for more details.
+    http_client: httpx.Client | None = Field(default=None, exclude=True)
+    """Optional ``httpx.Client``. Only used for async invocations. Must specify
+        ``http_async_client`` as well if you'd like a custom client for async
+        invocations.
+    """
+    http_async_client: httpx.AsyncClient | None = Field(default=None, exclude=True)
+
+    @property
+    def _http_complete_url(self) -> str:
+        return f"https://{self.snowflake_account}.snowflakecomputing.com/api/v2/cortex/inference:complete"
+
+    @property
+    def _http_headers(self) -> dict[str, Any]:
+        return {
+            "Authorization": f"Bearer {self.snowflake_pat}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+
+    @property
+    def _default_params(self) -> dict[str, Any]:
+        """Get the default parameters for calling OpenAI API."""
+        exclude_if_none: dict[str, Any] = {
+            "guardrails": self.guardrails,
+            "max_tokens": self.max_tokens,
+            "top_p": self.top_p,
+            "temperature": self.temperature,
+        }
+
+        params: dict[str, Any] = {
+            "model": self.model,
+            **{k: v for k, v in exclude_if_none.items() if v is not None},
+        }
+
+        return params
+
+    # ---------------------------
+    # Required methods
+    # ---------------------------
+    @property
+    def _llm_type(self) -> str:
+        return "snowflake-chat"
+
+    @property
+    def _identifying_params(self) -> dict[str, Any]:
+        return {"model": self.model, **self._default_params}
+
+    def _prepare_messages(
+        self, messages: list[BaseMessage]
+    ) -> list[dict[str, str | list[str | dict[Any, Any]]]]:
+        """Convert LangChain messages into Snowflake-compatible format."""
+        formatted: list[dict[str, str | list[str | dict[Any, Any]]]] = []
+        for msg in messages:
+            if isinstance(msg, HumanMessage):
+                role = "user"
+            elif isinstance(msg, AIMessage):
+                role = "assistant"
+            elif isinstance(msg, SystemMessage):
+                role = "system"
+            elif isinstance(msg, ToolMessage):
+                role = "user"
+            elif isinstance(msg, ChatMessage) and msg.role in SUPPORTED_ROLES:
+                role = msg.role
+            else:
+                raise TypeError(f"Got unknown type {msg}")
+            if isinstance(msg, ToolMessage):
+                message: dict[str, Any] = {
+                    "role": role,
+                    "content_list": [
+                        {
+                            "type": "tool_results",
+                            "tool_results": {
+                                "tool_use_id": msg.tool_call_id,
+                                "name": msg.name,
+                                "content": [{"type": "text", "text": msg.content}],  # type: ignore
+                            },
+                        }
+                    ],
+                }
+            else:
+                message = {"role": role, "content": msg.content}  # type: ignore
+            if isinstance(msg, AIMessage) and msg.tool_calls:
+                message["content_list"] = [
+                    {
+                        "type": "tool_use",
+                        "tool_use": {
+                            "tool_use_id": tool_call.get("id", None),
+                            "name": tool_call.get("name", None),
+                            "input": tool_call.get("args", None),
+                        },
+                    }
+                    for tool_call in msg.tool_calls
+                ]
+            formatted.append(message)
+        return formatted
+
+    # ---------------------------
+    # Core generation
+    # ---------------------------
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        chunks = list(
+            self._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+        )
+        return self._combine_chunks(chunks)
+
+    # ---------------------------
+    # Streaming
+    # ---------------------------
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        # Connect to Cortex endpoint with SSE
+        event_to_chunk = _EventToChunk()
+        for event in self._sse_request(messages, **kwargs):
+            chunk = event_to_chunk.add_event(event)
+            if chunk:
+                yield chunk
+
+    async def _astream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        event_to_chunk = _EventToChunk()
+        async for event in self._sse_request_async(messages, **kwargs):
+            chunk = event_to_chunk.add_event(event)
+            if chunk:
+                yield chunk
+
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        chunks = [
+            c
+            async for c in self._astream(
+                messages, stop=stop, run_manager=run_manager, **kwargs
+            )
+        ]
+        return self._combine_chunks(chunks)
+
+    def _combine_chunks(self, chunks: list[ChatGenerationChunk]) -> ChatResult:
+        """Combine streamed ChatGenerationChunks into a final message."""
+        final_chunk: ChatGenerationChunk | None = None
+
+        for chunk in chunks:
+            if final_chunk is None:
+                final_chunk = chunk
+            else:
+                final_chunk = final_chunk + chunk  # ChatGenerationChunk supports `+`
+
+        # If nothing came back from the stream, we return an empty result
+        if final_chunk is None:
+            return ChatResult(generations=[])
+
+        generation = ChatGeneration(
+            message=final_chunk.message,
+            generation_info=final_chunk.generation_info,
+        )
+
+        return ChatResult(generations=[generation])
+
+    def _sse_request(
+        self, messages: list[BaseMessage], **kwargs: Any
+    ) -> Generator[dict[str, Any], None, None]:
+        """Open a synchronous SSE stream to Snowflake Cortex."""
+        payload = self._build_complete_payload(messages, **kwargs)
+        final_http_client = self.http_client or httpx.Client(timeout=self.timeout)
+        with final_http_client as client:
+            with connect_sse(
+                client,
+                method="POST",
+                url=self._http_complete_url,
+                headers=self._http_headers,
+                json=payload,
+            ) as r:
+                if not r.response.is_success:
+                    r.response.read()
+                    logger.error(
+                        "HTTP error %d on POST %s with response: %s",
+                        r.response.status_code,
+                        r.response.url,
+                        r.response.text,
+                    )
+                    r.response.raise_for_status()
+                for event in r.iter_sse():
+                    yield event.json()
+
+    async def _sse_request_async(
+        self,
+        messages: list[BaseMessage],
+        **kwargs: Any,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Open an async SSE stream to Snowflake Cortex."""
+        payload = self._build_complete_payload(messages, **kwargs)
+        final_http_client = self.http_async_client or httpx.AsyncClient(
+            timeout=self.timeout
+        )
+        async with final_http_client as client:
+            async with aconnect_sse(
+                client,
+                method="POST",
+                url=self._http_complete_url,
+                headers=self._http_headers,
+                json=payload,
+            ) as r:
+                if not r.response.is_success:
+                    await r.response.aread()
+                    logger.error(
+                        "HTTP error %d on POST %s with response: %s",
+                        r.response.status_code,
+                        r.response.url,
+                        r.response.text,
+                    )
+                    r.response.raise_for_status()
+                async for event in r.aiter_sse():
+                    yield event.json()
+
+    def bind_tools(
+        self,
+        tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool],
+        *,
+        tool_choice: str | None = None,
+        **kwargs: Any,
+    ) -> Runnable[LanguageModelInput, BaseMessage]:
+        """Return a new instance of the model with tools bound.
+
+        Tools are serialized to Snowflake's API format under the `tools` field.
+        """
+        converted_tools: list[dict[str, Any]] = []
+        converted_snowflake_tools: list[dict[str, Any]] = []
+
+        #  """Bind tool-like objects to this chat model, ensuring they conform to
+        # expected formats."""
+
+        # formatted_tools = [convert_to_openai_tool(tool) for tool in tools]
+        # # self.test_tools.update(formatted_tools)
+        # formatted_tools_dict = {
+        #     tool["name"]: tool for tool in formatted_tools if "name" in tool
+        # }
+        # self.test_tools.update(formatted_tools_dict)
+
+        # return self
+
+        for t in tools:
+            converted_tool: dict[str, Any] = (
+                t if isinstance(t, dict) else convert_to_openai_tool(t)
+            )  # type: ignore
+            if "function" in converted_tool and "name" in converted_tool["function"]:
+                converted_tools.append(converted_tool)
+                converted_snowflake_tools.append(
+                    self._openai_tool_to_snowflake(converted_tool)
+                )
+            else:
+                logger.warning("Ignoring tool %s", converted_tool)
+        snowflake_tool_choice: dict[str, Any] | None = (
+            {"type": "tool", "name": [tool_choice]} if tool_choice else None
+        )
+        model_with_tools = self.bind(
+            tools=converted_tools,
+            tool_choice=tool_choice,
+            snowflake_tools=converted_snowflake_tools,
+            snowflake_tool_choice=snowflake_tool_choice,
+            **kwargs,
+        )
+        return model_with_tools
+
+    def _build_complete_payload(
+        self, messages: list[BaseMessage], **kwargs: Any
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": self._prepare_messages(messages),
+        }
+        payload.update(**self._default_params)
+        if tools := kwargs.pop("snowflake_tools", None):
+            payload["tools"] = tools
+
+        if tool_choice := kwargs.pop("snowflake_tool_choice", None):
+            payload["tool_choice"] = tool_choice
+        return payload
+
+    def _openai_tool_to_snowflake(self, tool: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "tool_spec": {
+                "type": "generic",
+                "name": tool["function"]["name"],
+                "input_schema": tool["function"]["parameters"],
+            }
+        }
